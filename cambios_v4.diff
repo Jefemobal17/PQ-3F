@@ -1,0 +1,447 @@
+--- NodoMedicion/NodoMedicion.ino (v3, respaldo)
++++ NodoMedicion/NodoMedicion.ino (v4)
+@@ -1,12 +1,15 @@
+ // =====================================================================
+-//  NODO DE MEDICION v3 (unificado) - ESP32-S3
++//  NODO DE MEDICION v4 - ESP32-S3
+ //  Tension:   ZMPT101B    -> PCB AFE -> GPIO2
+ //  Corriente: SCT-013-000 -> PCB AFE -> GPIO1
+ //
+ //  Une el nodo de corriente (v1) y el de tension + corriente (v2).
+-//  La medicion es la del v2 SIN CAMBIOS (muestreo I-V-V-I, ventana de
+-//  ciclos completos, compensacion de fase PH, Goertzel, energia).
+-//  Solo se AGREGA lo que necesita la pantalla nueva:
++//  [v4] Medicion por espectro con ventana de Hann: V, I, P, THD y fase salen de
++//       H1..H25, asi el ruido fuera de los armonicos no infla Vrms ni Irms.
++//  [v4] Frecuencia de muestreo exacta, picos sin ruido, lecturas suavizadas.
++//  [v4] La calibracion (cv, ci, cp, z, k) se guarda sola en la memoria flash.
++//  [v4] Registro en Google Sheets por WiFi (nube.h y config_red.h).
++//  Para la pantalla (protocolo sin cambios):
+ //    - desfase de la fundamental (phi) y cos phi (DPF); Q con signo
+ //    - un ciclo de V e I remuestreado a 128 puntos: promediado (filtro) y crudo
+ //    - armonicos H1..H25 de V y de I en milesimas de la fundamental
+@@ -24,6 +27,9 @@
+ //     cp         -> compensa el desfase V-I con carga RESISTIVA (plancha): FP -> 1
+ //     k 32.3     -> burden en ohm
+ //     e          -> reinicia la energia
++//     r          -> borra la calibracion guardada y vuelve a la del codigo
++//     w          -> estado del WiFi y de los envios a la hoja
++//     url https://script.google.com/macros/s/.../exec  -> guarda la direccion de la hoja
+ //
+ //  Protocolo hacia la pantalla (texto + checksum XOR, 921600 baudios):
+ //     $M,V,I,P,S,Q,FP,f,THDv,THDi,kWh,Ipk,Vpk,phi,DPF*HH   (Q > 0 inductivo, phi en grados)
+@@ -37,6 +43,8 @@
+ // =====================================================================
+ #include <Arduino.h>
+ #include <math.h>
++#include <Preferences.h>
++#include "nube.h"              // registro en Google Sheets por WiFi
+ 
+ // ---------------- Pines ----------------
+ #define PIN_CORRIENTE  1          // SCT-013-000 (ADC1_CH0)
+@@ -55,12 +63,12 @@
+ const float NSCT    = 2000.0f;            // SCT-013-000: 100 A : 50 mA
+ float       RB      = 32.3f;              // burden medido (ohm)  <- poner el de tu PCB
+ float       KI      = NSCT / RB / 1000.0f;// A por mV
+-float       CAL     = 1.048f;             // <- poner el CAL de tu PCB y verificar con 'ci'
+-float       ruidoMV = 2.9f;               // ruido de corriente sin carga (mV rms)
+-float       F       = 684.27f;            // V de red por V rms en el ADC (validado 12-214 V)
++float       CAL     = 0.9735f;            // [v4] provisional segun fotos del 18/12 (pinza 1.98-2.01 A): verificar con 'ci'
++float       ruidoMV = 0.9f;               // ruido de corriente en H1..H25 sin carga (mV rms), medir con 'z'
++float       F       = 696.80f;            // [v4] V de red por V rms en el ADC (214.0 V de referencia), verificar con 'cv'
+ float       PH      = 0.0f;               // desfase V-I compensado (muestras), ajustar con 'cp'
+ 
+-const float I_MIN = 0.25f;                // por debajo: I = 0, P = 0
++const float I_MIN = 0.10f;                // por debajo: I = 0, P = 0
+ const float I_THD = 1.0f;                 // minimo para THD de corriente
+ const float I_PHI = 0.5f;                 // minimo para desfase y cos phi
+ const float V_MIN = 20.0f;                // minimo para frecuencia y THD de tension
+@@ -81,17 +89,44 @@
+ static int16_t harmV[HMAX], harmI[HMAX];  // armonicos de la ultima ventana (milesimas)
+ static float   promV[NC], promI[NC];      // ciclo promediado entre ventanas (mV)
+ static bool    promOk = false;
++static float   crV[NC], crI[NC], nvV[NC], nvI[NC];   // [v4] ciclo crudo y promediado de la ventana (mV)
+ 
+ // Resultado de una ventana (antes de cualquier funcion, por el preprocesador de Arduino)
+ struct Med { float v, i, p, s, q, pf, f, thdv, thdi, ipk, vpk, dcI, dcV, iRawMV, vRmsMV, phi, dpf; };
+ 
++// [v4] Amplitud pico compleja (mV) de H1..H25
++struct Espectro { float re[HMAX + 1], im[HMAX + 1]; };
++static Espectro espV, espI;
++
++// [v4] Calibracion guardada en flash (se conserva al apagar)
++Preferences memoria;
++const float CAL0 = CAL, F0 = F, RB0 = RB, PH0 = PH, RUIDO0 = ruidoMV;   // valores del codigo
++
++void guardarCal() {
++  memoria.begin("cal", false);
++  memoria.putFloat("F", F);   memoria.putFloat("CAL", CAL); memoria.putFloat("RB", RB);
++  memoria.putFloat("PH", PH); memoria.putFloat("ruido", ruidoMV);
++  memoria.end();
++  Serial.println(">>> Calibracion guardada en el nodo.");
++}
++
++void cargarCal() {
++  memoria.begin("cal", false);
++  F  = memoria.getFloat("F", F0);   CAL = memoria.getFloat("CAL", CAL0); RB = memoria.getFloat("RB", RB0);
++  PH = memoria.getFloat("PH", PH0); ruidoMV = memoria.getFloat("ruido", RUIDO0);
++  memoria.end();
++  KI = NSCT / RB / 1000.0f;
++}
++
+ // Muestrea I y V intercalados. Orden I-V-V-I: los dos promedios quedan centrados en el mismo instante.
+ void muestrear(float &dcI, float &dcV) {
+   double si = 0, sv = 0;
+-  uint32_t t0 = micros(), t = t0;
++  uint32_t t = micros(), tPri = 0, tUlt = 0;
+   for (int n = 0; n < N; n++) {
+     while ((uint32_t)(micros() - t) < TS_US) {}
+     t += TS_US;
++    tUlt = micros();
++    if (n == 0) tPri = tUlt;
+     uint32_t a = analogReadMilliVolts(PIN_I);
+     uint32_t b = analogReadMilliVolts(PIN_V);
+     b += analogReadMilliVolts(PIN_V);
+@@ -101,7 +136,7 @@
+     si += xi[n];
+     sv += xv[n];
+   }
+-  FSreal = N * 1000000.0f / (float)(micros() - t0);
++  FSreal = (N - 1) * 1000000.0f / (float)(tUlt - tPri);   // [v4] entre la primera y la ultima muestra (antes salia 0.1 % baja)
+   dcI = si / N;
+   dcV = sv / N;
+   for (int n = 0; n < N; n++) { xi[n] -= dcI; xv[n] -= dcV; }
+@@ -148,41 +183,57 @@
+   return true;
+ }
+ 
+-// Tension en n + PH con interpolacion cubica de Lagrange (no atenua la onda)
+-inline bool vDesfasada(int n, float &v) {
+-  return interp(xv, n + PH, v);
++// [v4] Espectro H1..H25 de x[0..n) con ventana de Hann: no necesita un numero exacto de
++// muestras por ciclo y rechaza el ruido que no cae en los armonicos.
++void espectro(const float *x, int n, float f0, Espectro &e) {
++  static float xw[N];
++  float sumaW = 0;
++  for (int i = 0; i < n; i++) {
++    float w = 0.5f - 0.5f * cosf(2.0f * PI * i / n);
++    xw[i] = x[i] * w;
++    sumaW += w;
++  }
++  e.re[0] = e.im[0] = 0;
++  for (int k = 1; k <= HMAX; k++) {
++    e.re[k] = e.im[k] = 0;
++    if (k * f0 > 0.48f * FSreal) continue;
++    float th = 2.0f * PI * k * f0 / FSreal, cr = cosf(th), sr = sinf(th);
++    float c = 1, s = 0, re = 0, im = 0;
++    for (int i = 0; i < n; i++) {
++      re += xw[i] * c;
++      im -= xw[i] * s;
++      float c2 = c * cr - s * sr;
++      s = s * cr + c * sr;
++      c = c2;
++    }
++    e.re[k] = 2.0f * re / sumaW;
++    e.im[k] = 2.0f * im / sumaW;
++  }
+ }
+ 
+-// Fase (rad) de la componente fHz en x[0..n) (DFT de un solo punto)
+-float fase(const float *x, int n, float fHz) {
+-  float w = 2.0f * PI * fHz / FSreal;
+-  double re = 0, im = 0;
+-  for (int i = 0; i < n; i++) { re += x[i] * cos(w * i); im -= x[i] * sin(w * i); }
+-  return (float)atan2(im, re);
++// [v4] Valor eficaz al cuadrado (mV^2) de los armonicos desde 'k0' hasta H25
++float rms2(const Espectro &e, int k0) {
++  float s = 0;
++  for (int k = k0; k <= HMAX; k++) s += (e.re[k] * e.re[k] + e.im[k] * e.im[k]) * 0.5f;
++  return s;
+ }
+ 
+-// Amplitud pico de la componente fHz en x[0..n) (Goertzel)
+-float amplitud(const float *x, int n, float fHz) {
+-  float w = 2.0f * PI * fHz / FSreal, c = cosf(w), coef = 2.0f * c;
+-  float s1 = 0, s2 = 0;
+-  for (int i = 0; i < n; i++) { float s0 = x[i] + coef * s1 - s2; s2 = s1; s1 = s0; }
+-  float re = s1 - s2 * c, im = s2 * sinf(w);
+-  return 2.0f * sqrtf(re * re + im * im) / n;
++// [v4] THD (%) respecto de H1, descontando 'ruido2' (mV^2). Guarda H1..H25 en milesimas de H1.
++float thd(const Espectro &e, float ruido2, int16_t *h) {
++  for (int k = 0; k < HMAX; k++) h[k] = 0;
++  float a1 = sqrtf(e.re[1] * e.re[1] + e.im[1] * e.im[1]);
++  if (a1 <= 0) return -1;
++  for (int k = 1; k <= HMAX; k++)
++    h[k - 1] = (int16_t)lroundf(fminf(sqrtf(e.re[k] * e.re[k] + e.im[k] * e.im[k]) / a1 * 1000.0f, 32000.0f));
++  return 100.0f * sqrtf(fmaxf(0, rms2(e, 2) - ruido2)) / (a1 * 0.70710678f);
+ }
+ 
+-// THD (%) igual que en v2. [v3] Si 'h' no es nulo, guarda H1..H25 en milesimas de H1.
+-float thd(const float *x, int n, float f0, int16_t *h = nullptr) {
+-  float a1 = amplitud(x, n, f0);
+-  if (h) { for (int k = 0; k < HMAX; k++) h[k] = 0; }
+-  if (a1 <= 0) return -1;
+-  if (h) h[0] = 1000;
+-  float suma = 0;
+-  for (int k = 2; k <= HMAX && k * f0 < FSreal / 2; k++) {
+-    float a = amplitud(x, n, k * f0);
+-    suma += a * a;
+-    if (h) h[k - 1] = (int16_t)lroundf(fminf(a / a1 * 1000.0f, 32000.0f));
+-  }
+-  return 100.0f * sqrtf(suma) / a1;
++// [v4] Fase de la fundamental de V respecto de I (rad), SIN la compensacion PH
++float faseVI() {
++  float d = atan2f(espV.im[1], espV.re[1]) - atan2f(espI.im[1], espI.re[1]);
++  while (d > PI) d -= 2 * PI;
++  while (d < -PI) d += 2 * PI;
++  return d;
+ }
+ 
+ void enviar(const char *cuerpo) {
+@@ -229,10 +280,6 @@
+ 
+ // Envia ondas (U u W w) y armonicos (H J) de la ventana actual
+ void enviarOndas() {
+-  static float crV[NC], crI[NC], nvV[NC], nvI[NC];
+-  cicloSincrono(xv, PH, crV, nvV);
+-  cicloSincrono(xi, 0, crI, nvI);
+-
+   // Promedio entre ventanas (filtro): se reinicia si la amplitud cambia mas de 25 %
+   float eNuevo = 0, eProm = 0;
+   for (int j = 0; j < NC; j++) { eNuevo += nvI[j] * nvI[j] + nvV[j] * nvV[j]; eProm += promI[j] * promI[j] + promV[j] * promV[j]; }
+@@ -257,43 +304,52 @@
+   float pkV = picoAbs(xv), pkI = picoAbs(xi);
+   m.f = (pkV * F / 1000.0f > V_MIN * 1.41f) ? ciclos(xv, pkV) : ciclos(xi, pkI);
+ 
+-  int L = iB - iA;
+-  double sv2 = 0, si2 = 0, svi = 0;
+-  int nvi = 0;
+-  for (int n = iA; n < iB; n++) {
+-    sv2 += (double)xv[n] * xv[n];
+-    si2 += (double)xi[n] * xi[n];
+-    float v;
+-    if (vDesfasada(n, v)) { svi += (double)v * xi[n]; nvi++; }
++  const int   L  = iB - iA;
++  const float f0 = (m.f > 45 && m.f < 65) ? m.f : 60.0f;
++  const float w1 = 2.0f * PI * f0 / FSreal;       // rad por muestra de la fundamental
++  espectro(xv + iA, L, f0, espV);
++  espectro(xi + iA, L, f0, espI);
++
++  // P = suma de V_k * I_k * cos(fase), con la tension adelantada PH muestras
++  float pm = 0;
++  for (int k = 1; k <= HMAX; k++) {
++    float c = cosf(k * w1 * PH), s = sinf(k * w1 * PH);
++    float vr = espV.re[k] * c - espV.im[k] * s, vi = espV.re[k] * s + espV.im[k] * c;
++    pm += (vr * espI.re[k] + vi * espI.im[k]) * 0.5f;
+   }
++
+   const float kV = F / 1000.0f, kI = KI * CAL;
+-  m.vRmsMV = sqrt(sv2 / L);
+-  m.iRawMV = sqrt(si2 / L);
++  m.vRmsMV = sqrtf(rms2(espV, 1));
++  m.iRawMV = sqrtf(rms2(espI, 1));
+   m.v = m.vRmsMV * kV;
+   float limpio = m.iRawMV * m.iRawMV - ruidoMV * ruidoMV;
+   m.i = (limpio > 0) ? sqrtf(limpio) * kI : 0;
+-  m.p = (nvi > 0) ? (float)(svi / nvi) * kV * kI : 0;
+-  m.vpk = pkV * kV;
+-  m.ipk = pkI * kI;
++  m.p = pm * kV * kI;
+ 
++  // Picos sobre el ciclo promediado: una muestra con ruido ya no fija el pico
++  cicloSincrono(xv, PH, crV, nvV);
++  cicloSincrono(xi, 0, crI, nvI);
++  m.vpk = 0; m.ipk = 0;
++  for (int j = 0; j < NC; j++) {
++    m.vpk = fmaxf(m.vpk, fabsf(nvV[j]) * kV);
++    m.ipk = fmaxf(m.ipk, fabsf(nvI[j]) * kI);
++  }
++
+   if (m.i < I_MIN) { m.i = 0; m.p = 0; m.ipk = 0; }
+   m.s = m.v * m.i;
+   if (m.p > m.s) m.p = m.s;               // el ruido no puede dar FP > 1
+   m.pf = (m.s > 1.0f) ? m.p / m.s : 0;
+   m.q  = sqrtf(fmaxf(0, m.s * m.s - m.p * m.p));
+ 
+-  float f0 = (m.f > 45 && m.f < 65) ? m.f : 60.0f;
+-  m.thdv = (m.v >= V_MIN) ? thd(xv + iA, L, f0, harmV) : -1;
+-  m.thdi = (m.i >= I_THD) ? thd(xi + iA, L, f0, harmI) : -1;
++  m.thdv = (m.v >= V_MIN) ? thd(espV, 0, harmV) : -1;
++  m.thdi = (m.i >= I_THD) ? thd(espI, ruidoMV * ruidoMV * (HMAX - 1) / HMAX, harmI) : -1;
+   if (m.thdv < 0) for (int k = 0; k < HMAX; k++) harmV[k] = 0;
+   if (m.thdi < 0) for (int k = 0; k < HMAX; k++) harmI[k] = 0;
+ 
+-  // [v3] Desfase de la fundamental (V respecto de I), con la misma compensacion PH que la potencia.
+-  // phi > 0: la corriente atrasa (carga inductiva). Q toma ese signo.
++  // Desfase de la fundamental. phi > 0: la corriente atrasa (carga inductiva). Q toma ese signo.
+   m.phi = 0; m.dpf = 0;
+   if (m.i >= I_PHI && m.v >= V_MIN && m.f > 0) {
+-    float w = 2.0f * PI * m.f / FSreal;
+-    float d = fase(xv + iA, L, m.f) + w * PH - fase(xi + iA, L, m.f);
++    float d = faseVI() + w1 * PH;
+     while (d > PI) d -= 2 * PI;
+     while (d < -PI) d += 2 * PI;
+     m.phi = d * 180.0f / PI;
+@@ -303,6 +359,36 @@
+   return m;
+ }
+ 
++// [v4] Suaviza las lecturas entre ventanas (digitos estables). Si la carga o la red
++// cambian de golpe, salta al valor nuevo sin retardo.
++Med suavizar(const Med &m) {
++  static Med s;
++  static bool listo = false;
++  bool salto = !listo || fabsf(m.v - s.v) > 1.0f + 0.01f * s.v || fabsf(m.i - s.i) > 0.05f + 0.03f * s.i
++               || fabsf(m.phi - s.phi) > 10 || (m.f > 0) != (s.f > 0) || (m.i > 0) != (s.i > 0)
++               || (m.thdv < 0) != (s.thdv < 0) || (m.thdi < 0) != (s.thdi < 0);
++  if (salto) { s = m; listo = true; return s; }
++  const float a = 0.3f;
++  Med r = m;
++  r.v    = s.v    + a * (m.v    - s.v);
++  r.i    = s.i    + a * (m.i    - s.i);
++  r.p    = s.p    + a * (m.p    - s.p);
++  r.f    = s.f    + a * (m.f    - s.f);
++  r.thdv = s.thdv + a * (m.thdv - s.thdv);
++  r.thdi = s.thdi + a * (m.thdi - s.thdi);
++  r.vpk  = s.vpk  + a * (m.vpk  - s.vpk);
++  r.ipk  = s.ipk  + a * (m.ipk  - s.ipk);
++  r.phi  = s.phi  + a * (m.phi  - s.phi);
++  r.s = r.v * r.i;
++  if (r.p > r.s) r.p = r.s;
++  r.pf = (r.s > 1.0f) ? r.p / r.s : 0;
++  r.q  = sqrtf(fmaxf(0, r.s * r.s - r.p * r.p));
++  if (r.phi < 0) r.q = -r.q;
++  if (m.dpf != 0) r.dpf = cosf(r.phi * PI / 180.0f);
++  s = r;
++  return r;
++}
++
+ float promedio(char que, int veces) {
+   float a = 0;
+   for (int k = 0; k < veces; k++) {
+@@ -314,56 +400,96 @@
+ 
+ // Mide el desfase V-I de la fundamental con carga resistiva y lo compensa (FP -> 1)
+ void calibrarFase() {
++  const float phPrevio = PH;
+   PH = 0;
+   Med m = calcular();
+   if (m.i < 1.0f || m.v < 50 || m.f <= 0) {
+     Serial.println(">>> 'cp' necesita tension, >= 1 A de carga RESISTIVA y frecuencia valida.");
++    PH = phPrevio;                         // [v4] si falla, conserva la compensacion anterior
+     return;
+   }
+-  int L = iB - iA;
+-  float d = fase(xi + iA, L, m.f) - fase(xv + iA, L, m.f);     // fase de I respecto de V
+-  while (d > PI) d -= 2 * PI;
+-  while (d < -PI) d += 2 * PI;
++  float d = 0;
++  for (int k = 0; k < 8; k++) { m = calcular(); d -= faseVI() / 8; }   // fase de I respecto de V, 8 ventanas
+   PH = d / (2.0f * PI * m.f / FSreal);                         // en muestras
+   Serial.printf(">>> Desfase medido %.2f grados -> PH = %.3f muestras (%.1f us). Copialo en PH.\n",
+                 d * 180.0f / PI, PH, PH * 1e6f / FSreal);
++  guardarCal();
+ }
+ 
+ void comando(String c) {
+   c.trim();
+   if (c.length() == 0) return;
++  if (c.startsWith("url ")) { Nube::guardarUrl(c.substring(4)); return; }   // antes de pasar a minusculas
+   c.replace(',', '.');
+   c.toLowerCase();
+   if (c == "z") {
+     float prev = ruidoMV; ruidoMV = 0;
+-    ruidoMV = promedio('i', 8);
++    ruidoMV = promedio('i', 16);
++    if (ruidoMV > 8) { ruidoMV = prev; Serial.println(">>> Hay corriente en la pinza: quita la carga y repite 'z'."); return; }
+     if (ruidoMV <= 0) ruidoMV = prev;
+     Serial.printf(">>> Ruido de corriente = %.2f mV rms (~%.2f A)\n", ruidoMV, ruidoMV * KI);
++    guardarCal();
+   } else if (c.startsWith("ci") || (c.startsWith("c") && c.length() > 1 && (c[1] == ' ' || isdigit(c[1])))) {
+     float real = c.substring(c.startsWith("ci") ? 2 : 1).toFloat();   // 'c 5.11' como en v1
+-    float mv = promedio('i', 8);
++    float mv = promedio('i', 16);
+     if (real > 0 && mv * KI > 0.05f) {
+       CAL = real / (mv * KI);
+       Serial.printf(">>> CAL = %.4f (real %.2f A). Copialo en CAL.\n", CAL, real);
++      guardarCal();
+     } else Serial.println(">>> Corriente muy baja o valor invalido.");
+   } else if (c.startsWith("cv")) {
+     float real = c.substring(2).toFloat();
+-    float mv = promedio('v', 8);
++    float mv = promedio('v', 16);
+     if (real > 20 && mv > 5) {
+       F = real / (mv / 1000.0f);
+       Serial.printf(">>> F = %.4f V/V (real %.2f V). Copialo en F.\n", F, real);
++      guardarCal();
+     } else Serial.println(">>> Tension muy baja o valor invalido.");
+   } else if (c == "cp") {
+     calibrarFase();
+   } else if (c.startsWith("k")) {
+     float rb = c.substring(1).toFloat();
+-    if (rb > 1 && rb < 1000) { RB = rb; KI = NSCT / RB / 1000.0f; Serial.printf(">>> RB = %.2f ohm\n", RB); }
++    if (rb > 1 && rb < 1000) { RB = rb; KI = NSCT / RB / 1000.0f; Serial.printf(">>> RB = %.2f ohm\n", RB); guardarCal(); }
+   } else if (c == "e") {
+     energiaWh = 0;
+     Serial.println(">>> Energia reiniciada");
++  } else if (c == "r") {
++    memoria.begin("cal", false); memoria.clear(); memoria.end();
++    cargarCal();
++    Serial.printf(">>> Calibracion del codigo: F = %.2f | CAL = %.4f | RB = %.2f | PH = %.3f | ruido = %.2f mV\n", F, CAL, RB, PH, ruidoMV);
++  } else if (c == "w") {
++    Nube::estado();
+   }
+ }
+ 
++// [v4] Promedia las ventanas de cada periodo y entrega una fila a la tarea de WiFi
++void registrar(const Med &m) {
++  static double a[12];
++  static int n = 0, nd = 0, nt = 0, nv = 0;
++  static uint32_t t0 = millis();
++  a[0] += m.v; a[1] += m.i; a[2] += m.p; a[3] += m.s; a[4] += m.q; a[5] += m.f; a[6] += m.ipk; a[7] += m.vpk;
++  if (m.thdv >= 0) { a[8] += m.thdv; nv++; }
++  if (m.thdi >= 0) { a[9] += m.thdi; nt++; }
++  if (m.dpf != 0)  { a[10] += m.phi; a[11] += m.dpf; nd++; }
++  n++;
++  if (millis() - t0 < REGISTRO_S * 1000UL) return;
++  t0 += REGISTRO_S * 1000UL;
++  if (millis() - t0 > REGISTRO_S * 1000UL) t0 = millis();
++  Registro r;
++  r.ms = millis();
++  r.v = a[0] / n; r.i = a[1] / n; r.p = a[2] / n; r.s = a[3] / n; r.q = a[4] / n; r.f = a[5] / n;
++  r.ipk = a[6] / n; r.vpk = a[7] / n;
++  r.pf = (r.s > 1) ? r.p / r.s : 0;
++  r.thdv = nv ? a[8] / nv : -1;
++  r.thdi = nt ? a[9] / nt : -1;
++  r.phi = nd ? a[10] / nd : 0;
++  r.dpf = nd ? a[11] / nd : 0;
++  r.kwh = energiaWh / 1000.0;
++  Nube::agregar(r);
++  for (int k = 0; k < 12; k++) a[k] = 0;
++  n = nd = nt = nv = 0;
++}
++
+ // [v3] Ordenes desde la pantalla por GPIO18 (si el cable esta conectado)
+ void leerPantalla() {
+   static char buf[32];
+@@ -398,8 +524,10 @@
+   analogReadResolution(12);
+   analogSetPinAttenuation(PIN_I, ADC_11db);
+   analogSetPinAttenuation(PIN_V, ADC_11db);
+-  Serial.println("\n=== Nodo de medicion v3 | V en GPIO2 | I en GPIO1 ===");
++  Serial.println("\n=== Nodo de medicion v4 | V en GPIO2 | I en GPIO1 ===");
++  cargarCal();
+   Serial.printf("F = %.2f | RB = %.2f | CAL = %.4f | ruido = %.2f mV | PH = %.2f\n", F, RB, CAL, ruidoMV, PH);
++  Nube::iniciar();                         // WiFi en el nucleo 0; la medicion sigue en el 1
+   tPrev = millis();
+ }
+ 
+@@ -409,6 +537,8 @@
+   uint32_t ahora = millis();
+   energiaWh += m.p * (ahora - tPrev) / 3600000.0;
+   tPrev = ahora;
++  registrar(m);
++  m = suavizar(m);                         // solo para mostrar: la energia y el registro usan la ventana real
+ 
+   char b[220];
+   snprintf(b, sizeof b, "M,%.2f,%.3f,%.1f,%.1f,%.1f,%.3f,%.2f,%.1f,%.1f,%.5f,%.3f,%.1f,%.1f,%.3f",

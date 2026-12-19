@@ -1,0 +1,68 @@
+--- NodoMedicion/nube.h (antes)
++++ NodoMedicion/nube.h (corregido)
+-  NetworkClientSecure cliente;
+-  cliente.useBuiltinCACertBundle();        // verifica que el servidor sea realmente Google
+-  HTTPClient http;
+-  http.setConnectTimeout(10000);
+-  http.setTimeout(20000);
+-  http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);   // Google responde con una redireccion
+-  if (!http.begin(cliente, destino)) { ultimoHttp = -100; return false; }
+-  http.addHeader("Content-Type", "application/json");
+-  const int codigo = http.POST(cuerpo);
+-  ultimoHttp = codigo;
+-  bool ok = false;
+-  if (codigo == 200) {
+-    String resp = http.getString();
+-    ok = resp.indexOf("\"ok\":true") >= 0;
+-    if (!ok) Serial.printf(">>> La hoja rechazo el envio: %s\n", resp.substring(0, 120).c_str());
+-  } else {
+-    Serial.printf(">>> Envio a la hoja fallido (HTTP %d), se reintentara\n", codigo);
+-  }
+-  http.end();
+-  return ok;
+-}
++  NetworkClientSecure cliente;
++  cliente.useBuiltinCACertBundle();        // verifica que el servidor sea realmente Google
++  String resp, lugar;
++  int codigo;
++  {
++    HTTPClient http;
++    http.setConnectTimeout(10000);
++    http.setTimeout(20000);
++    http.setFollowRedirects(HTTPC_DISABLE_FOLLOW_REDIRECTS);
++    if (!http.begin(cliente, destino)) { ultimoHttp = -100; return false; }
++    http.addHeader("Content-Type", "application/json");
++    codigo = http.POST(cuerpo);
++    if (codigo == 302) lugar = http.getLocation();
++    else if (codigo == 200) resp = http.getString();
++    http.end();
++  }
++  // Google guarda las filas y deja la respuesta en otra direccion. Se pide con un GET nuevo:
++  // la redireccion automatica de HTTPClient repite el Content-Length del POST y Google da HTTP 400.
++  if (codigo == 302) {
++    if (!lugar.startsWith("https://script.googleusercontent.com/")) {
++      ultimoHttp = codigo;
++      Serial.println(">>> Google pide iniciar sesion: en la implementacion, el acceso debe ser 'Cualquier persona'.");
++      return false;
++    }
++    cliente.stop();
++    HTTPClient http;
++    http.setConnectTimeout(10000);
++    http.setTimeout(20000);
++    if (!http.begin(cliente, lugar)) { ultimoHttp = -101; return false; }
++    codigo = http.GET();
++    if (codigo == 200) resp = http.getString();
++    http.end();
++  }
++  ultimoHttp = codigo;
++  if (codigo != 200) {
++    Serial.printf(">>> Envio a la hoja fallido (HTTP %d), se reintentara\n", codigo);
++    return false;
++  }
++  if (resp.indexOf("\"ok\":true") < 0) {
++    Serial.printf(">>> La hoja rechazo el envio: %s\n", resp.substring(0, 120).c_str());
++    return false;
++  }
++  if (enviadas == 0) Serial.println(">>> Primer envio a la hoja confirmado.");
++  return true;
++}
